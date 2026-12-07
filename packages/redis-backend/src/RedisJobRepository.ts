@@ -1,7 +1,7 @@
 import debug from 'debug';
 import { Redis } from 'ioredis';
 import { randomUUID } from 'crypto';
-import { toJobId, computeJobState } from 'agenda';
+import { toJobId, computeJobState, JobLockLostError } from 'agenda';
 import type {
 	JobRepository,
 	JobRepositoryOptions,
@@ -13,7 +13,8 @@ import type {
 	JobsOverview,
 	JobWithState,
 	JobsSort,
-	SortDirection
+	SortDirection,
+	UnlockJobsOptions
 } from 'agenda';
 import type { RedisBackendConfig, RedisJobData } from './types.js';
 
@@ -136,6 +137,8 @@ export class RedisJobRepository implements JobRepository {
 				data.lockedAtMs && data.lockedAtMs !== 'null'
 					? new Date(parseInt(data.lockedAtMs, 10))
 					: undefined,
+			lockOwner:
+				data.lockOwner && data.lockOwner !== 'null' ? data.lockOwner : undefined,
 			lastFinishedAt:
 				data.lastFinishedAt && data.lastFinishedAt !== 'null'
 					? new Date(data.lastFinishedAt)
@@ -198,6 +201,7 @@ export class RedisJobRepository implements JobRepository {
 			nextRunAt: job.nextRunAt?.toISOString() || 'null',
 			type: job.type || 'normal',
 			lockedAtMs: job.lockedAt ? String(job.lockedAt.getTime()) : 'null',
+			lockOwner: job.lockOwner ?? 'null',
 			lastFinishedAt: job.lastFinishedAt?.toISOString() || 'null',
 			failedAt: job.failedAt?.toISOString() || 'null',
 			failCount: job.failCount !== undefined ? String(job.failCount) : 'null',
@@ -620,19 +624,34 @@ export class RedisJobRepository implements JobRepository {
 
 		const jobId = job._id.toString();
 
-		// Only unlock jobs which are not currently processed (nextRunAt is not null)
-		const nextRunAt = await this.redis.hget(this.key(`job:${jobId}`), 'nextRunAt');
-		if (nextRunAt && nextRunAt !== 'null') {
-			await this.redis.hset(this.key(`job:${jobId}`), 'lockedAtMs', 'null');
-		}
+		// Atomic compare-and-release: respects the nextRunAt guard used by
+		// unlockJob and, when the job carries a lockOwner token, only clears
+		// the lock while that token still owns it.
+		await this.redis.eval(
+			RedisJobRepository.UNLOCK_JOB_SCRIPT,
+			1,
+			this.key(`job:${jobId}`),
+			job.lockOwner ?? '',
+			'1'
+		);
 	}
 
-	async unlockJobs(jobIds: (JobId | string)[]): Promise<void> {
+	async unlockJobs(
+		jobIds: ReadonlyArray<JobId | string>,
+		options?: UnlockJobsOptions
+	): Promise<void> {
 		if (jobIds.length === 0) return;
+		const owners = options?.owners;
 
-		for (const jobId of jobIds) {
-			const id = jobId.toString();
-			await this.redis.hset(this.key(`job:${id}`), 'lockedAtMs', 'null');
+		for (const rawId of jobIds) {
+			const id = rawId.toString();
+			await this.redis.eval(
+				RedisJobRepository.UNLOCK_JOB_SCRIPT,
+				1,
+				this.key(`job:${id}`),
+				owners?.get(id) ?? '',
+				'0'
+			);
 		}
 	}
 
@@ -644,6 +663,7 @@ export class RedisJobRepository implements JobRepository {
 
 		const jobId = job._id.toString();
 		const now = new Date();
+		const lockOwner = randomUUID();
 
 		// Use WATCH/MULTI/EXEC for atomic check-and-set
 		await this.redis.watch(this.key(`job:${jobId}`));
@@ -680,6 +700,7 @@ export class RedisJobRepository implements JobRepository {
 			const result = await this.redis
 				.multi()
 				.hset(this.key(`job:${jobId}`), 'lockedAtMs', String(now.getTime()))
+				.hset(this.key(`job:${jobId}`), 'lockOwner', lockOwner)
 				.hset(this.key(`job:${jobId}`), 'lastModifiedBy', options?.lastModifiedBy ?? 'null')
 				.hset(this.key(`job:${jobId}`), 'updatedAt', now.toISOString())
 				.exec();
@@ -699,6 +720,75 @@ export class RedisJobRepository implements JobRepository {
 	}
 
 	/**
+	 * Atomic conditional release of one job lock.
+	 *
+	 * KEYS[1] = `{prefix}job:{id}` hash key
+	 * ARGV[1] = expected lockOwner token ('') to skip the owner check
+	 * ARGV[2] = '1' to enforce the unlockJob nextRunAt guard (field present
+	 *           and not 'null'), '0' to release regardless (unlockJobs/stop)
+	 *
+	 * Returns 1 when the lock was released, 0 when it was left untouched
+	 * (missing job, nextRunAt guard, or owner token mismatch - i.e. another
+	 * executor took over).
+	 */
+	private static readonly UNLOCK_JOB_SCRIPT = `
+		local jobKey = KEYS[1]
+		if redis.call('EXISTS', jobKey) == 0 then
+			return 0
+		end
+		if ARGV[2] == '1' then
+			local nextRunAt = redis.call('HGET', jobKey, 'nextRunAt')
+			if nextRunAt == false or nextRunAt == 'null' then
+				return 0
+			end
+		end
+		if ARGV[1] ~= '' then
+			if redis.call('HGET', jobKey, 'lockOwner') ~= ARGV[1] then
+				return 0
+			end
+		end
+		redis.call('HSET', jobKey, 'lockedAtMs', 'null', 'lockOwner', 'null')
+		return 1
+	`;
+
+	/**
+	 * Atomic owner-fenced state write for saveJobState.
+	 *
+	 * KEYS[1] = `{prefix}job:{id}` hash key
+	 * KEYS[2] = `{prefix}jobs:by_next_run_at` sorted set
+	 * ARGV[1] = expected lockOwner token ('' to skip the owner check)
+	 * ARGV[2] = '1' when this is the terminal release (clear lockOwner)
+	 * ARGV[3] = nextRunAt score for the sorted set ('' to skip ZADD)
+	 * ARGV[4] = job id (sorted-set member)
+	 * ARGV[5..] = alternating hash field/value pairs to HSET
+	 *
+	 * Returns 1 when applied, 0 when the owner token mismatches (write and
+	 * index update both skipped), -1 when the job hash no longer exists.
+	 */
+	private static readonly SAVE_JOB_STATE_SCRIPT = `
+		local jobKey = KEYS[1]
+		if redis.call('EXISTS', jobKey) == 0 then
+			return -1
+		end
+		local expectedOwner = ARGV[1]
+		if expectedOwner ~= '' then
+			if redis.call('HGET', jobKey, 'lockOwner') ~= expectedOwner then
+				return 0
+			end
+		end
+		for i = 5, #ARGV, 2 do
+			redis.call('HSET', jobKey, ARGV[i], ARGV[i + 1])
+		end
+		if ARGV[2] == '1' then
+			redis.call('HSET', jobKey, 'lockOwner', 'null')
+		end
+		if ARGV[3] ~= '' then
+			redis.call('ZADD', KEYS[2], tonumber(ARGV[3]), ARGV[4])
+		end
+		return 1
+	`;
+
+	/**
 	 * Lua script for atomic find-and-lock operation.
 	 * This ensures that only one worker can lock a job, even under concurrent access.
 	 *
@@ -711,6 +801,7 @@ export class RedisJobRepository implements JobRepository {
 	 * ARGV[3] = lockTime ISO string
 	 * ARGV[4] = lastModifiedBy
 	 * ARGV[5] = sort direction ('asc' or 'desc')
+	 * ARGV[6] = fresh lockOwner token (ownership fence for this claim)
 	 *
 	 * Returns: job ID if locked, nil if no job available
 	 */
@@ -725,6 +816,7 @@ export class RedisJobRepository implements JobRepository {
 		local lockTime = ARGV[3]
 		local lastModifiedBy = ARGV[4]
 		local sortDir = ARGV[5]
+		local lockOwner = ARGV[6]
 		local keyPrefix = KEYS[3]
 
 		-- Get scores and sort candidates
@@ -784,7 +876,7 @@ export class RedisJobRepository implements JobRepository {
 						-- Lock the job atomically
 						local lockTimeMs = redis.call('TIME')
 						local lockTimestamp = (lockTimeMs[1] * 1000) + math.floor(lockTimeMs[2] / 1000)
-						redis.call('HSET', jobKey, 'lockedAtMs', tostring(lockTimestamp), 'lastModifiedBy', lastModifiedBy, 'updatedAt', lockTime)
+						redis.call('HSET', jobKey, 'lockedAtMs', tostring(lockTimestamp), 'lockOwner', lockOwner, 'lastModifiedBy', lastModifiedBy, 'updatedAt', lockTime)
 						return candidate.id
 					end
 				end
@@ -814,7 +906,8 @@ export class RedisJobRepository implements JobRepository {
 			lockDeadline.getTime().toString(),
 			lockTime.toISOString(),
 			options?.lastModifiedBy ?? 'null',
-			this.sort.nextRunAt || 'asc'
+			this.sort.nextRunAt || 'asc',
+			randomUUID()
 		) as string | null;
 
 		if (!result) {
@@ -841,14 +934,6 @@ export class RedisJobRepository implements JobRepository {
 		const jobId = job._id.toString();
 		const now = new Date().toISOString();
 
-		// Check if job exists
-		const exists = await this.redis.exists(this.key(`job:${jobId}`));
-		if (!exists) {
-			throw new Error(
-				`job ${job._id} (name: ${job.name}) cannot be updated in the database, maybe it does not exist anymore?`
-			);
-		}
-
 		// Update state fields
 		const updates: Record<string, string> = {
 			lockedAtMs: job.lockedAt ? String(job.lockedAt.getTime()) : 'null',
@@ -864,17 +949,38 @@ export class RedisJobRepository implements JobRepository {
 			updatedAt: now
 		};
 
-		await this.redis.hset(this.key(`job:${jobId}`), updates);
-
 		// Update the sorted set score for nextRunAt
-		if (job.nextRunAt) {
-			const score = this.getJobScore(job.nextRunAt, job.priority);
-			await this.redis.zadd(this.key('jobs:by_next_run_at'), score, jobId);
-		} else {
-			await this.redis.zadd(
-				this.key('jobs:by_next_run_at'),
-				Number.MAX_SAFE_INTEGER,
-				jobId
+		const score = job.nextRunAt
+			? String(this.getJobScore(job.nextRunAt, job.priority))
+			: String(Number.MAX_SAFE_INTEGER);
+
+		const isRelease = Boolean(job.lockOwner) && !job.lockedAt;
+		const result = (await this.redis.eval(
+			RedisJobRepository.SAVE_JOB_STATE_SCRIPT,
+			2,
+			this.key(`job:${jobId}`),
+			this.key('jobs:by_next_run_at'),
+			job.lockOwner ?? '',
+			isRelease ? '1' : '0',
+			score,
+			jobId,
+			...Object.entries(updates).flat()
+		)) as number;
+
+		if (result === -1) {
+			throw new Error(
+				`job ${job._id} (name: ${job.name}) cannot be updated in the database, maybe it does not exist anymore?`
+			);
+		}
+
+		if (result === 0) {
+			// Owner token mismatch: another executor took over the lock. The
+			// write (and the index update) was deliberately not applied.
+			if (job.lockOwner) {
+				throw new JobLockLostError(jobId, job.lockOwner);
+			}
+			throw new Error(
+				`job ${job._id} (name: ${job.name}) cannot be updated in the database, maybe it does not exist anymore?`
 			);
 		}
 	}

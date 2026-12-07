@@ -37,6 +37,7 @@ export { fullAgendaTestSuite, type FullAgendaTestConfig } from './full-test-suit
 
 // Individual test suites for fine-grained control
 export { repositoryTestSuite, type RepositoryTestConfig } from './repository-test-suite.js';
+export { lockOwnershipTestSuite } from './lock-ownership-test-suite.js';
 export {
 	notificationChannelTestSuite,
 	type NotificationChannelTestConfig

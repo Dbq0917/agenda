@@ -8,6 +8,7 @@ import { JobPriority, parsePriority } from './utils/priority.js';
 import { computeFromInterval, computeFromRepeatAt } from './utils/nextRunAt.js';
 import { applyAllDateConstraints } from './utils/dateConstraints.js';
 import type { BackoffContext } from './utils/backoff.js';
+import { isJobLockLostError } from './lockOwnership.js';
 
 const log = debug('agenda:job');
 
@@ -99,7 +100,8 @@ export class Job<DATA = unknown | void> {
 		'failedAt',
 		'failCount',
 		'failReason',
-		'progress'
+		'progress',
+		'lockOwner'
 	]);
 
 	/**
@@ -764,6 +766,11 @@ export class Job<DATA = unknown | void> {
 		} finally {
 			this.forkedChild = undefined;
 			this.attrs.lockedAt = undefined;
+			// True when the terminal state write was fenced off because another
+			// executor now owns the lock. In that case this execution must not
+			// remove the job (an unconditional remove would delete the row the
+			// new owner is still working on).
+			let lockOwnershipLost = false;
 			try {
 				await this.agenda.db.saveJobState(this.attrs, {
 					lastModifiedBy: this.agenda.attrs.name || undefined
@@ -772,7 +779,16 @@ export class Job<DATA = unknown | void> {
 			} catch (err) {
 				// in case this fails, we ignore it
 				// this can e.g. happen if the job gets removed during the execution
-				log('[%s:%s] was not saved to database', this.attrs.name, this.attrs._id, err);
+				if (isJobLockLostError(err)) {
+					lockOwnershipLost = true;
+					log(
+						'[%s:%s] terminal state write was fenced off: another executor owns the lock now',
+						this.attrs.name,
+						this.attrs._id
+					);
+				} else {
+					log('[%s:%s] was not saved to database', this.attrs.name, this.attrs._id, err);
+				}
 			}
 
 			this.agenda.emit('complete', this);
@@ -808,7 +824,7 @@ export class Job<DATA = unknown | void> {
 
 
 			// Auto-remove completed one-time jobs
-			if (succeeded && !this.attrs.nextRunAt) {
+			if (succeeded && !this.attrs.nextRunAt && !lockOwnershipLost) {
 				const definition = this.agenda.definitions[this.attrs.name];
 				const shouldRemove = definition?.removeOnComplete ?? this.agenda.attrs.removeOnComplete;
 				if (shouldRemove) {

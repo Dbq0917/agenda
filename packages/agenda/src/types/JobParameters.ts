@@ -97,6 +97,25 @@ export interface JobParameters<DATA = unknown | void> {
 
 	lastModifiedBy?: string;
 
+	/**
+	 * Unique token identifying the current lock acquisition (ownership fence).
+	 *
+	 * The repository mints a fresh token every time a job is atomically claimed
+	 * (`lockJob` / `getNextJobToRun`) and stores it alongside `lockedAt`. Every
+	 * processor-managed state write (`saveJobState`) and every lock release is
+	 * conditional on this token matching the stored value.
+	 *
+	 * When a worker stalls past `lockLifetime` and another worker claims the job,
+	 * the stored token is replaced. The stale worker's later writes then match
+	 * zero rows and cannot overwrite the new owner's progress, result, or lock.
+	 * The legitimate owner's renewals (`touch`) and completion writes still
+	 * match because their token is unchanged.
+	 *
+	 * Undefined for unlocked jobs and for writes that do not go through the
+	 * processor lock path (e.g. user `save()` of a brand-new job).
+	 */
+	lockOwner?: string;
+
 	/** Forks a new node sub process for executing this job */
 	fork?: boolean;
 

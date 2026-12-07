@@ -23,6 +23,7 @@ import { JobPriority, parsePriority } from './utils/priority.js';
 import { JobProcessor } from './JobProcessor.js';
 import { calculateProcessEvery } from './utils/processEvery.js';
 import { getCallerFilePath } from './utils/stack.js';
+import { buildLockOwnersMap } from './lockOwnership.js';
 const log = debug('agenda');
 
 const DefaultOptions = {
@@ -1174,11 +1175,17 @@ export class Agenda extends EventEmitter {
 		const lockedJobs = this.jobProcessor.stop();
 
 		log('Agenda._unlockJobs()');
-		const jobIds = lockedJobs?.map(job => job.attrs._id) || [];
+		const jobIds = lockedJobs?.map(job => job.attrs._id) ?? [];
+		// Pass each prefetched job's lockOwner token so the repository can
+		// compare-and-release. A token-checked unlock only clears locks this
+		// processor still owns; a job whose lease expired and was taken by
+		// another machine is left untouched (otherwise stop() would clear the
+		// new owner's lock and a third worker could pick the same job up).
+		const owners = buildLockOwnersMap(lockedJobs?.map(job => job.attrs) ?? []);
 
 		if (jobIds.length > 0) {
 			log('about to unlock jobs with ids: %O', jobIds);
-			await this.db.unlockJobs(jobIds);
+			await this.db.unlockJobs(jobIds, { owners });
 		}
 
 		// A lock query that was already in flight can still lock a job after the processor
@@ -1256,14 +1263,18 @@ export class Agenda extends EventEmitter {
 
 		// Stop taking new work before waiting: no more fills, and jobs that were prefetched
 		// (locked) but never started are not started anymore. Release their locks right away
-		// so other workers can claim them while the running jobs finish. Releasing them only
-		// after the wait could clear a lock another worker took after ours expired, since
-		// unlockJobs() does not check the lock owner. Running jobs keep their locks.
+		// so other workers can claim them while the running jobs finish. The release is
+		// owner-checked via each job's lockOwner token, so it cannot clear a lock another
+		// worker acquired after this processor's lease expired. Running jobs keep their
+		// locks until they finish (their terminal fenced write releases them).
 		const unstartedJobs = this.jobProcessor.stop();
 		const unstartedIds = unstartedJobs.map(job => job.attrs._id);
+		// Owner-checked release (see stop()): never clear a lock another worker
+		// acquired after this processor's lease expired.
+		const unstartedOwners = buildLockOwnersMap(unstartedJobs.map(job => job.attrs));
 		if (unstartedIds.length > 0) {
 			log('Agenda.drain unlocking %d jobs that never started', unstartedIds.length);
-			await this.db.unlockJobs(unstartedIds);
+			await this.db.unlockJobs(unstartedIds, { owners: unstartedOwners });
 		}
 
 		const result = await this.jobProcessor.drain(opts);
@@ -1312,6 +1323,8 @@ export * from './Job.js';
 export * from './types/JobQuery.js';
 
 export * from './types/JobRepository.js';
+
+export * from './lockOwnership.js';
 
 export * from './types/NotificationChannel.js';
 

@@ -2,6 +2,26 @@ import type { JobParameters, JobId } from './JobParameters.js';
 import type { JobsQueryOptions, JobsResult, JobsOverview } from './JobQuery.js';
 
 /**
+ * Options for {@link JobRepository.unlockJobs}.
+ */
+export interface UnlockJobsOptions {
+	/**
+	 * Optional lock-owner tokens keyed by job id (string form).
+	 *
+	 * For every id present in this map with a non-empty token, the unlock is a
+	 * compare-and-delete: the lock is only cleared while the stored
+	 * `lockOwner` still equals the token. Ids absent from the map (or with an
+	 * empty token) are released unconditionally, preserving the legacy
+	 * `unlockJobs(ids)` behaviour for direct callers and older drivers.
+	 *
+	 * Agenda's stop()/drain() pass the tokens of the jobs the local processor
+	 * prefetched so stopping one worker never clears a lock another worker
+	 * acquired after this worker's lease expired.
+	 */
+	owners?: ReadonlyMap<string, string>;
+}
+
+/**
  * Options passed to repository methods that modify jobs
  */
 export interface JobRepositoryOptions {
@@ -78,6 +98,15 @@ export interface JobRepository {
 
 	/**
 	 * Update job state fields (lockedAt, lastRunAt, progress, etc.)
+	 *
+	 * When `job.lockOwner` is set (the token returned by the claiming
+	 * `lockJob` / `getNextJobToRun` call), the update MUST be conditional on
+	 * the stored `lockOwner` matching it. If the token no longer matches
+	 * (the lease expired and another executor claimed the job), the update
+	 * matches zero rows and the implementation throws `JobLockLostError`
+	 * instead of overwriting the new owner's state. When `job.lockOwner` is
+	 * absent the legacy update-by-id behaviour applies (direct callers and
+	 * test doubles).
 	 */
 	saveJobState(job: JobParameters, options: JobRepositoryOptions | undefined): Promise<void>;
 
@@ -96,9 +125,13 @@ export interface JobRepository {
 	unlockJob(job: JobParameters): Promise<void>;
 
 	/**
-	 * Unlock multiple jobs by ID
+	 * Unlock multiple jobs by ID.
+	 *
+	 * With {@link UnlockJobsOptions.owners} the release for those ids is
+	 * owner-checked (fencing); without it (or for ids missing from the map)
+	 * the unlock is unconditional.
 	 */
-	unlockJobs(jobIds: (JobId | string)[]): Promise<void>;
+	unlockJobs(jobIds: ReadonlyArray<JobId | string>, options?: UnlockJobsOptions): Promise<void>;
 
 	/**
 	 * Find and lock the next job to run for a given job type

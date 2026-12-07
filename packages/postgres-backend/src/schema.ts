@@ -11,6 +11,7 @@ export function getCreateTableSQL(tableName: string): string {
 			next_run_at TIMESTAMPTZ,
 			type VARCHAR(10) NOT NULL DEFAULT 'normal' CHECK (type IN ('normal', 'single')),
 			locked_at TIMESTAMPTZ,
+			lock_owner VARCHAR(64),
 			last_finished_at TIMESTAMPTZ,
 			failed_at TIMESTAMPTZ,
 			fail_count INTEGER DEFAULT NULL,
@@ -43,7 +44,10 @@ export function getMigrationSQL(tableName: string): string[] {
 	return [
 		`ALTER TABLE "${tableName}" ADD COLUMN IF NOT EXISTS start_date TIMESTAMPTZ`,
 		`ALTER TABLE "${tableName}" ADD COLUMN IF NOT EXISTS end_date TIMESTAMPTZ`,
-		`ALTER TABLE "${tableName}" ADD COLUMN IF NOT EXISTS skip_days JSONB`
+		`ALTER TABLE "${tableName}" ADD COLUMN IF NOT EXISTS skip_days JSONB`,
+		// Ownership fence token minted per lock acquisition; used to reject
+		// writes/releases from executors whose lease expired and was taken over.
+		`ALTER TABLE "${tableName}" ADD COLUMN IF NOT EXISTS lock_owner VARCHAR(64)`
 	];
 }
 

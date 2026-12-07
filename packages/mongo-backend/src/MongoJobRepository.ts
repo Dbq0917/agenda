@@ -22,10 +22,12 @@ import type {
 	JobsSort,
 	JobRepository,
 	JobRepositoryOptions,
+	UnlockJobsOptions,
 	RemoveJobsOptions,
 	SortDirection
 } from 'agenda';
 import { toJobId, computeJobState } from 'agenda';
+import { JobLockLostError, createLockOwnerToken } from 'agenda';
 import type { MongoJobRepositoryConfig, OptionalKeysToNullable } from './types.js';
 import { hasMongoProtocol } from './hasMongoProtocol.js';
 
@@ -129,7 +131,8 @@ function computeJobObj<DATA = unknown>(job: WithId<MongoJobDocument>): JobParame
 		debounceStartedAt: job.debounceStartedAt ?? undefined,
 		startDate: job.startDate ?? undefined,
 		endDate: job.endDate ?? undefined,
-		skipDays: job.skipDays ?? undefined
+		skipDays: job.skipDays ?? undefined,
+		lockOwner: job.lockOwner ?? undefined
 	};
 }
 
@@ -159,7 +162,8 @@ const NULLABLE_JOB_FIELDS = [
 	'fork',
 	'startDate',
 	'endDate',
-	'skipDays'
+	'skipDays',
+	'lockOwner'
 ] as const;
 
 /**
@@ -567,23 +571,70 @@ export class MongoJobRepository implements JobRepository {
 
 	async unlockJob(job: JobParameters): Promise<void> {
 		if (!job._id) return;
-		// only unlock jobs which are not currently processed (nextRunAt is not null)
-		await this.collection.updateOne(
-			{ _id: new ObjectId(job._id.toString()), nextRunAt: { $ne: null } },
-			{ $unset: { lockedAt: true } }
-		);
+		const id = new ObjectId(job._id.toString());
+		// Only unlock jobs which are not currently processed (nextRunAt is not
+		// null). When the job carries a lockOwner token, release only while that
+		// token still owns the lock: a stale worker's release must not clear the
+		// lock of the executor that took over after its lease expired.
+		const criteria: Filter<MongoJobDocument> = {
+			_id: id,
+			nextRunAt: { $ne: null }
+		};
+		if (job.lockOwner) {
+			criteria.lockOwner = job.lockOwner as MongoJobDocument['lockOwner'];
+		}
+		await this.collection.updateOne(criteria, {
+			$unset: { lockedAt: true, lockOwner: true }
+		});
 	}
 
 	/**
 	 * Internal method to unlock jobs so that they can be re-run
 	 */
-	async unlockJobs(jobIds: (JobId | string)[]): Promise<void> {
+	async unlockJobs(
+		jobIds: ReadonlyArray<JobId | string>,
+		options?: UnlockJobsOptions
+	): Promise<void> {
 		if (jobIds.length === 0) return;
-		const objectIds = jobIds.map(id => new ObjectId(id.toString()));
-		// Unlock jobs by ID regardless of nextRunAt status.
-		// When a one-time job starts running, nextRunAt becomes null,
-		// but we still want to unlock it when stop() is called.
-		await this.collection.updateMany({ _id: { $in: objectIds } }, { $unset: { lockedAt: true } });
+
+		const owners = options?.owners;
+		const plainIds: string[] = [];
+		const ownedTargets: Array<{ id: string; lockOwner: string }> = [];
+		for (const rawId of jobIds) {
+			const id = rawId.toString();
+			const token = owners?.get(id);
+			if (token) {
+				ownedTargets.push({ id, lockOwner: token });
+			} else {
+				plainIds.push(id);
+			}
+		}
+
+		// Plain ids perform an unconditional release (direct callers / legacy
+		// contract), regardless of nextRunAt status. When a one-time job starts
+		// running, nextRunAt becomes null, but we still want to unlock it when
+		// stop() is called.
+		if (plainIds.length > 0) {
+			const objectIds = plainIds.map(id => new ObjectId(id));
+			await this.collection.updateMany(
+				{ _id: { $in: objectIds } },
+				{ $unset: { lockedAt: true, lockOwner: true } }
+			);
+		}
+
+		// Token-bearing targets are compare-and-delete: a stopping processor
+		// only releases locks it still owns.
+		await Promise.all(
+			ownedTargets.map(async target => {
+				await this.collection.updateOne(
+					{
+						_id: new ObjectId(target.id),
+						lockOwner: target.lockOwner as MongoJobDocument['lockOwner']
+					},
+					{ $unset: { lockedAt: true, lockOwner: true } }
+				);
+			})
+		);
 	}
 
 	async lockJob(
@@ -605,6 +656,7 @@ export class MongoJobRepository implements JobRepository {
 		const update: UpdateFilter<MongoJobDocument> = {
 			$set: {
 				lockedAt: new Date(),
+				lockOwner: createLockOwnerToken(),
 				lastModifiedBy: options?.lastModifiedBy ?? null
 			}
 		};
@@ -630,6 +682,9 @@ export class MongoJobRepository implements JobRepository {
 		options: JobRepositoryOptions | undefined
 	): Promise<JobParameters | undefined> {
 		const lockTime = now ?? new Date();
+		// Fresh ownership fence for this claim. The atomic findAndUpdate below
+		// writes it together with lockedAt, so only the winning executor knows it.
+		const lockOwner = createLockOwnerToken();
 
 		/**
 		 * Query used to find job to run
@@ -654,6 +709,7 @@ export class MongoJobRepository implements JobRepository {
 		const JOB_PROCESS_SET_QUERY: UpdateFilter<MongoJobDocument> = {
 			$set: {
 				lockedAt: lockTime,
+				lockOwner,
 				lastModifiedBy: options?.lastModifiedBy ?? null
 			}
 		};
@@ -759,6 +815,10 @@ export class MongoJobRepository implements JobRepository {
 			throw new Error('Cannot save job state without job ID');
 		}
 		const id = new ObjectId(job._id.toString());
+		// A processor-held job carries the lockOwner token minted at claim time.
+		// The write is only applied while that token still matches the stored
+		// one; a stale executor whose lease was taken over matches zero rows.
+		const isRelease = Boolean(job.lockOwner) && !job.lockedAt;
 		const $set = {
 			lockedAt: job.lockedAt ? new Date(job.lockedAt) : null,
 			nextRunAt: job.nextRunAt ? new Date(job.nextRunAt) : null,
@@ -768,19 +828,28 @@ export class MongoJobRepository implements JobRepository {
 			failCount: job.failCount ?? null,
 			failedAt: job.failedAt ? new Date(job.failedAt) : null,
 			lastFinishedAt: job.lastFinishedAt ? new Date(job.lastFinishedAt) : null,
-			lastModifiedBy: options?.lastModifiedBy ?? null
+			lastModifiedBy: options?.lastModifiedBy ?? null,
+			...(isRelease ? { lockOwner: null } : {})
 		};
 
 		log('[job %s] save job state: \n%O', job._id, $set);
 
+		const criteria: Filter<MongoJobDocument> = { _id: id, name: job.name };
+		if (job.lockOwner) {
+			criteria.lockOwner = job.lockOwner as MongoJobDocument['lockOwner'];
+		}
+
 		const result = await this.collection.updateOne(
-			{ _id: id, name: job.name },
+			criteria,
 			{
 				$set
 			}
 		);
 
 		if (!result.acknowledged || result.matchedCount !== 1) {
+			if (job.lockOwner) {
+				throw new JobLockLostError(job._id.toString(), job.lockOwner);
+			}
 			throw new Error(
 				`job ${job._id} (name: ${job.name}) cannot be updated in the database, maybe it does not exist anymore?`
 			);

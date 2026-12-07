@@ -28,6 +28,7 @@
 
 import type { AgendaBackend, NotificationChannel } from '../../src/index.js';
 import { repositoryTestSuite } from './repository-test-suite.js';
+import { lockOwnershipTestSuite } from './lock-ownership-test-suite.js';
 import { agendaTestSuite, type ForkHelperConfig } from './agenda-test-suite.js';
 import { jobProcessorTestSuite } from './jobprocessor-test-suite.js';
 import { retryTestSuite } from './retry-test-suite.js';
@@ -80,7 +81,7 @@ export function fullAgendaTestSuite(config: FullAgendaTestConfig): void {
 
 	// Repository tests
 	if (!skip.repository) {
-		repositoryTestSuite({
+		const repositoryConfig = {
 			name: `${config.name} Repository`,
 			createRepository: async () => {
 				const backend = await config.createBackend();
@@ -90,7 +91,9 @@ export function fullAgendaTestSuite(config: FullAgendaTestConfig): void {
 				// Backend cleanup handles this
 			}
 			// clearJobs not passed - repositoryTestSuite uses removeJobs as default
-		});
+		};
+		repositoryTestSuite(repositoryConfig);
+		lockOwnershipTestSuite(repositoryConfig);
 	}
 
 	// Main Agenda integration tests

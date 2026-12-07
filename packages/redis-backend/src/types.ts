@@ -39,6 +39,7 @@ export interface RedisJobData {
 	nextRunAt: string | null;
 	type: 'normal' | 'single';
 	lockedAtMs: string | null;
+	lockOwner: string | null;
 	lastFinishedAt: string | null;
 	failedAt: string | null;
 	failCount: string | null;

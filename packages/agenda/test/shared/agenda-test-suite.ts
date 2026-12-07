@@ -1348,6 +1348,7 @@ export function agendaTestSuite(config: AgendaTestConfig): void {
 		describe('drain', () => {
 			it('should wait for all running jobs to complete', async () => {
 				const completedJobs: string[] = [];
+				const startedJobs: string[] = [];
 
 				agenda.define('drain-test', async (job: Job) => {
 					await new Promise(resolve => setTimeout(resolve, 200));
@@ -1356,8 +1357,14 @@ export function agendaTestSuite(config: AgendaTestConfig): void {
 
 				await agenda.start();
 
-				// Set up listener before scheduling to avoid race condition
-				const startEvent = waitForEvent(agenda, 'start:drain-test');
+				// Track every start and only drain once all three jobs have been
+				// dispatched into the running set. Waiting on just the first start
+				// raced the processor's setImmediate dispatch chain: a sibling still
+				// queued could be classified as "never started" and its prefetched
+				// lock released by drain(), so it would never execute.
+				agenda.on('start:drain-test', (job: Job) => {
+					startedJobs.push(job.attrs._id?.toString() || 'unknown');
+				});
 
 				// Schedule multiple jobs
 				await Promise.all([
@@ -1366,8 +1373,12 @@ export function agendaTestSuite(config: AgendaTestConfig): void {
 					agenda.now('drain-test')
 				]);
 
-				// Wait for at least one job to start
-				await startEvent;
+				// Wait for all three to actually start (bounded) before draining.
+				const startDeadline = Date.now() + 10000;
+				while (startedJobs.length < 3 && Date.now() < startDeadline) {
+					await delay(10);
+				}
+				expect(startedJobs).toHaveLength(3);
 
 				// Drain should wait for all to complete
 				const result = await agenda.drain();

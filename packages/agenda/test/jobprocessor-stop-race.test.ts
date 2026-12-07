@@ -107,7 +107,7 @@ class InMemoryRepository implements JobRepository {
 		}
 	}
 
-	async unlockJobs(ids: unknown[]) {
+	async unlockJobs(ids: ReadonlyArray<unknown>) {
 		for (const id of ids) {
 			const existing = this.store.get(String(id));
 			if (existing) {

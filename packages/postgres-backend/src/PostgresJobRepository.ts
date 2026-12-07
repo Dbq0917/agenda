@@ -2,7 +2,9 @@ import debug from 'debug';
 import { Pool, PoolClient } from 'pg';
 import {
 	toJobId,
-	computeJobState
+	computeJobState,
+	JobLockLostError,
+	createLockOwnerToken
 } from 'agenda';
 import type {
 	JobRepository,
@@ -15,7 +17,8 @@ import type {
 	JobsOverview,
 	JobWithState,
 	JobsSort,
-	SortDirection
+	SortDirection,
+	UnlockJobsOptions
 } from 'agenda';
 import type { PostgresBackendConfig, PostgresJobRow } from './types.js';
 import {
@@ -186,6 +189,7 @@ export class PostgresJobRepository implements JobRepository {
 			nextRunAt: row.next_run_at,
 			type: row.type,
 			lockedAt: row.locked_at ?? undefined,
+			lockOwner: row.lock_owner ?? undefined,
 			lastFinishedAt: row.last_finished_at ?? undefined,
 			failedAt: row.failed_at ?? undefined,
 			failCount: row.fail_count ?? undefined,
@@ -519,23 +523,63 @@ export class PostgresJobRepository implements JobRepository {
 		if (!job._id) return;
 
 		// Only unlock jobs which are not currently processed (nextRunAt is not null)
+		// A lockOwner token makes this a compare-and-release so a stale worker
+		// cannot clear a lock another executor took over.
+		if (job.lockOwner) {
+			await this.pool.query(
+				`UPDATE "${this.tableName}"
+				 SET locked_at = NULL, lock_owner = NULL
+				 WHERE id = $1 AND next_run_at IS NOT NULL AND lock_owner = $2`,
+				[job._id.toString(), job.lockOwner]
+			);
+			return;
+		}
 		await this.pool.query(
 			`UPDATE "${this.tableName}"
-			 SET locked_at = NULL
+			 SET locked_at = NULL, lock_owner = NULL
 			 WHERE id = $1 AND next_run_at IS NOT NULL`,
 			[job._id.toString()]
 		);
 	}
 
-	async unlockJobs(jobIds: (JobId | string)[]): Promise<void> {
+	async unlockJobs(
+		jobIds: ReadonlyArray<JobId | string>,
+		options?: UnlockJobsOptions
+	): Promise<void> {
 		if (jobIds.length === 0) return;
 
-		const ids = jobIds.map(id => id.toString());
-		await this.pool.query(
-			`UPDATE "${this.tableName}"
-			 SET locked_at = NULL
-			 WHERE id = ANY($1::uuid[])`,
-			[ids]
+		const owners = options?.owners;
+		const plainIds: string[] = [];
+		const ownedTargets: Array<{ id: string; lockOwner: string }> = [];
+		for (const rawId of jobIds) {
+			const id = rawId.toString();
+			const token = owners?.get(id);
+			if (token) {
+				ownedTargets.push({ id, lockOwner: token });
+			} else {
+				plainIds.push(id);
+			}
+		}
+
+		if (plainIds.length > 0) {
+			await this.pool.query(
+				`UPDATE "${this.tableName}"
+				 SET locked_at = NULL, lock_owner = NULL
+				 WHERE id = ANY($1::uuid[])`,
+				[plainIds]
+			);
+		}
+
+		// Token-bearing targets are released only while the token still owns the lock.
+		await Promise.all(
+			ownedTargets.map(async target => {
+				await this.pool.query(
+					`UPDATE "${this.tableName}"
+					 SET locked_at = NULL, lock_owner = NULL
+					 WHERE id = $1 AND lock_owner = $2`,
+					[target.id, target.lockOwner]
+				);
+			})
 		);
 	}
 
@@ -548,9 +592,10 @@ export class PostgresJobRepository implements JobRepository {
 		const orderBy = `next_run_at ${this.toSqlDirection(this.sort.nextRunAt || 'asc')} NULLS LAST, priority ${this.toSqlDirection(this.sort.priority || 'desc')}`;
 
 		// Atomic lock using UPDATE ... RETURNING
+		const lockOwner = createLockOwnerToken();
 		const result = await this.pool.query<PostgresJobRow>(
 			`UPDATE "${this.tableName}"
-			 SET locked_at = NOW(), last_modified_by = $4
+			 SET locked_at = NOW(), lock_owner = $5, last_modified_by = $4
 			 WHERE id = (
 				 SELECT id FROM "${this.tableName}"
 				 WHERE id = $1
@@ -563,7 +608,7 @@ export class PostgresJobRepository implements JobRepository {
 				 FOR UPDATE SKIP LOCKED
 			 )
 			 RETURNING *`,
-			[job._id.toString(), job.name, job.nextRunAt, options?.lastModifiedBy || null]
+			[job._id.toString(), job.name, job.nextRunAt, options?.lastModifiedBy || null, lockOwner]
 		);
 
 		if (result.rows.length === 0) {
@@ -581,12 +626,13 @@ export class PostgresJobRepository implements JobRepository {
 		options: JobRepositoryOptions | undefined
 	): Promise<JobParameters | undefined> {
 		const lockTime = now ?? new Date();
+		const lockOwner = createLockOwnerToken();
 		const orderBy = `next_run_at ${this.toSqlDirection(this.sort.nextRunAt || 'asc')} NULLS LAST, priority ${this.toSqlDirection(this.sort.priority || 'desc')}`;
 
 		// Find and lock job atomically using UPDATE ... RETURNING with subquery
 		const result = await this.pool.query<PostgresJobRow>(
 			`UPDATE "${this.tableName}"
-			 SET locked_at = $1, last_modified_by = $5
+			 SET locked_at = $1, lock_owner = $6, last_modified_by = $5
 			 WHERE id = (
 				 SELECT id FROM "${this.tableName}"
 				 WHERE name = $2
@@ -600,7 +646,7 @@ export class PostgresJobRepository implements JobRepository {
 				 FOR UPDATE SKIP LOCKED
 			 )
 			 RETURNING *`,
-			[lockTime, jobName, nextScanAt, lockDeadline, options?.lastModifiedBy || null]
+			[lockTime, jobName, nextScanAt, lockDeadline, options?.lastModifiedBy || null, lockOwner]
 		);
 
 		if (result.rows.length === 0) {
@@ -618,6 +664,12 @@ export class PostgresJobRepository implements JobRepository {
 			throw new Error('Cannot save job state without job ID');
 		}
 
+		// Owner-fenced state write: when the job carries the claim token, the
+		// UPDATE only lands while lock_owner still equals it. A stale executor
+		// whose lease was taken over updates zero rows.
+		const lockOwnerToken = job.lockOwner ?? null;
+		const isRelease = Boolean(job.lockOwner) && !job.lockedAt;
+
 		const result = await this.pool.query(
 			`UPDATE "${this.tableName}"
 			 SET locked_at = $2,
@@ -628,8 +680,10 @@ export class PostgresJobRepository implements JobRepository {
 				 fail_count = $7,
 				 failed_at = $8,
 				 last_finished_at = $9,
-				 last_modified_by = $11
-			 WHERE id = $1 AND name = $10`,
+				 last_modified_by = $11,
+				 lock_owner = CASE WHEN $13::boolean THEN NULL ELSE lock_owner END
+			 WHERE id = $1 AND name = $10
+			   AND ($12::text IS NULL OR lock_owner = $12)`,
 			[
 				job._id.toString(),
 				job.lockedAt || null,
@@ -641,11 +695,16 @@ export class PostgresJobRepository implements JobRepository {
 				job.failedAt || null,
 				job.lastFinishedAt || null,
 				job.name,
-				options?.lastModifiedBy || null
+				options?.lastModifiedBy || null,
+				lockOwnerToken,
+				isRelease
 			]
 		);
 
 		if (result.rowCount !== 1) {
+			if (job.lockOwner) {
+				throw new JobLockLostError(job._id.toString(), job.lockOwner);
+			}
 			throw new Error(
 				`job ${job._id} (name: ${job.name}) cannot be updated in the database, maybe it does not exist anymore?`
 			);

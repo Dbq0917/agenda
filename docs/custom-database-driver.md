@@ -257,6 +257,14 @@ interface JobRepository {
 
   /**
    * Update job state fields (lockedAt, lastRunAt, progress, etc.)
+   *
+   * When `job.lockOwner` is set (the token returned by lockJob /
+   * getNextJobToRun), the update MUST be conditional on the stored
+   * `lockOwner` matching it. A stale executor whose lease expired and whose
+   * job was claimed by another worker then updates zero rows and should throw
+   * `JobLockLostError` (exported from the `agenda` package) instead of
+   * overwriting the new owner's state. When `job.lockOwner` is absent, use
+   * the legacy update-by-id behaviour.
    */
   saveJobState(job: JobParameters): Promise<void>;
 
@@ -268,13 +276,25 @@ interface JobRepository {
 
   /**
    * Unlock a single job
+   *
+   * When `job.lockOwner` is present, release only while the stored owner
+   * token matches (compare-and-delete).
    */
   unlockJob(job: JobParameters): Promise<void>;
 
   /**
-   * Unlock multiple jobs by ID
+   * Unlock multiple jobs by ID.
+   *
+   * `options.owners` is an optional `Map<jobId, lockOwnerToken>` populated by
+   * Agenda's stop()/drain() for the jobs the local processor prefetched.
+   * Ids present in the map must be released only when their stored
+   * `lockOwner` matches; ids absent from the map are released
+   * unconditionally (legacy behaviour).
    */
-  unlockJobs(jobIds: (JobId | string)[]): Promise<void>;
+  unlockJobs(
+    jobIds: (JobId | string)[],
+    options?: { owners?: ReadonlyMap<string, string> }
+  ): Promise<void>;
 
   /**
    * Find and lock the next job to run for a given job type
@@ -287,6 +307,43 @@ interface JobRepository {
   ): Promise<JobParameters | undefined>;
 }
 ```
+
+## Lock Ownership and Fencing
+
+Running several Agenda machines against one shared store can turn a stale
+lease into a split-brain execution: a worker stalls past `lockLifetime`,
+another worker atomically claims the same job, and the first worker later
+writes its progress/result back by job id, overwriting the new owner.
+
+To prevent this, every atomic claim (`lockJob` and `getNextJobToRun`) mints a
+fresh, unguessable `lockOwner` token (a UUID) and persists it on the job
+alongside `lockedAt`. The token is returned in the claimed `JobParameters`
+and carried by the processor's `Job` instance. All processor-managed writes
+are then fenced:
+
+- `saveJobState(job)` adds `lockOwner = job.lockOwner` to the update
+  predicate while the token is present. A heartbeat (`touch`), the run-start
+  state, and the terminal success/failure write all match only while this
+  execution still owns the lock. The terminal release (when
+  `job.lockedAt` is falsy) also clears `lockOwner`.
+- A fenced write that matches zero rows throws `JobLockLostError`; the write
+  has affected nothing, so the stale executor cannot clobber the current
+  owner's progress, success/failure state, or dead-letter record.
+- `unlockJob(job)` and `unlockJobs(ids, { owners })` perform the same
+  compare-and-delete. `Agenda.stop()` and `Agenda.drain()` pass the tokens of
+  the jobs their own processor prefetched, so stopping one machine never
+  clears a lock that another machine acquired after the first machine's lease
+  expired (which would otherwise let a third worker pick the job up).
+- The legitimate owner is never blocked: its token is unchanged by renewals
+  and normal completion, so its conditional writes and releases match.
+- The guard is implemented entirely as query predicates / atomic scripts; it
+  never closes or resets the database, Redis, or notification connections, so
+  the shared connections keep serving all workers after a fenced-off write.
+
+The shipped MongoDB, PostgreSQL and Redis backends implement this contract.
+Custom drivers should follow the same conditional semantics; drivers that
+ignore `lockOwner` keep the legacy last-writer-wins behaviour and do not get
+split-brain protection.
 
 ## NotificationChannel Interface
 

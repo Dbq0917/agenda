@@ -46,6 +46,7 @@ export interface PostgresJobRow {
 	next_run_at: Date | null;
 	type: 'normal' | 'single';
 	locked_at: Date | null;
+	lock_owner: string | null;
 	last_finished_at: Date | null;
 	failed_at: Date | null;
 	fail_count: number | null;
