@@ -193,8 +193,7 @@ export class JobProcessor {
 		log.extend('drain')('drain called, clearing interval for processJobs()');
 
 		// Normalize options
-		const opts: DrainOptions =
-			typeof options === 'number' ? { timeout: options } : options ?? {};
+		const opts: DrainOptions = typeof options === 'number' ? { timeout: options } : (options ?? {});
 
 		// Stop accepting new jobs and stop starting queued ones; running jobs are unaffected
 		this.isRunning = false;
@@ -325,7 +324,9 @@ export class JobProcessor {
 		);
 
 		// Fill the queue for this job type and process
-		await this.jobQueueFilling(notification.jobName);
+		const nextScanAt = new Date(Date.now() + this.processEvery);
+		this.nextScanAt = nextScanAt;
+		await this.jobQueueFilling(notification.jobName, nextScanAt);
 		this.jobProcessing();
 	}
 
@@ -341,10 +342,13 @@ export class JobProcessor {
 		log.extend('process')('starting to process jobs');
 
 		// Go through each jobName set in 'Agenda.process' and fill the queue with the next jobs
+		const now = new Date();
+		this.nextScanAt = new Date(now.valueOf() + this.processEvery);
+		const nextScanAt = this.nextScanAt;
 		await Promise.all(
 			Object.keys(this.agenda.definitions).map(async jobName => {
 				log.extend('process')('queuing up job to process: [%s]', jobName);
-				await this.jobQueueFilling(jobName);
+				await this.jobQueueFilling(jobName, nextScanAt);
 			})
 		);
 		this.jobProcessing();
@@ -391,7 +395,8 @@ export class JobProcessor {
 
 	private async findAndLockNextJob(
 		jobName: string,
-		definition: JobDefinition
+		definition: JobDefinition,
+		nextScanAt: Date = this.nextScanAt
 	): Promise<JobWithId | undefined> {
 		const lockDeadline = new Date(Date.now().valueOf() - definition.lockLifetime);
 		log.extend('findAndLockNextJob')(
@@ -401,7 +406,7 @@ export class JobProcessor {
 		// Find ONE and ONLY ONE job and set the 'lockedAt' time so that job begins to be processed
 		const result = await this.agenda.db.getNextJobToRun(
 			jobName,
-			this.nextScanAt,
+			nextScanAt,
 			lockDeadline,
 			undefined,
 			{ lastModifiedBy: this.agenda.attrs.name || undefined }
@@ -423,8 +428,8 @@ export class JobProcessor {
 	 * @param {String} name fill a queue with specific job name
 	 * @returns {undefined}
 	 */
-	private jobQueueFilling(name: string): Promise<void> {
-		const fill = this.fillQueue(name).finally(() => {
+	private jobQueueFilling(name: string, nextScanAt: Date = this.nextScanAt): Promise<void> {
+		const fill = this.fillQueue(name, nextScanAt).finally(() => {
 			this.pendingQueueFills.delete(fill);
 		});
 		this.pendingQueueFills.add(fill);
@@ -440,7 +445,7 @@ export class JobProcessor {
 		}
 	}
 
-	private async fillQueue(name: string): Promise<void> {
+	private async fillQueue(name: string, nextScanAt: Date = this.nextScanAt): Promise<void> {
 		if (!this.isRunning) {
 			log.extend('jobQueueFilling')('JobProcessor stopped, not filling queue for [%s]', name);
 			return;
@@ -449,25 +454,18 @@ export class JobProcessor {
 		this.isJobQueueFilling.set(name, true);
 
 		try {
-			// Don't lock because of a limit we have set (lockLimit, etc)
-			if (!this.shouldLock(name)) {
-				log.extend('jobQueueFilling')('lock limit reached in queue filling for [%s]', name);
-				return;
-			}
+			// Keep locking until this job type has nothing left in the scan window.
+			// All locks in one fill share the same cutoff so a long backlog cannot
+			// walk the window forward and prefetch jobs from later scans.
+			while (this.isRunning && this.shouldLock(name)) {
+				// For this job name, find the next job to run and lock it!
+				const job = await this.findAndLockNextJob(name, this.agenda.definitions[name], nextScanAt);
 
-			// Set the date of the next time we are going to run _processEvery function
-			const now = new Date();
-			this.nextScanAt = new Date(now.valueOf() + this.processEvery);
+				if (!job) {
+					log.extend('jobQueueFilling')('Cannot lock job [%s]', name);
+					break;
+				}
 
-			// For this job name, find the next job to run and lock it!
-			const job = await this.findAndLockNextJob(name, this.agenda.definitions[name]);
-
-			// Still have the job?
-			// 1. Add it to lock list
-			// 2. Add count of locked jobs
-			// 3. Queue the job to actually be run now that it is locked
-			// 4. Recursively run this same method we are in to check for more available jobs of same type!
-			if (job) {
 				if (job.attrs.name !== name) {
 					throw new Error(
 						`got different job name: ${job.attrs.name} (actual) !== ${name} (expected)`
@@ -484,7 +482,7 @@ export class JobProcessor {
 						job.attrs._id
 					);
 					await this.agenda.db.unlockJob(job.attrs);
-					return;
+					break;
 				}
 
 				// Before en-queing job make sure we haven't exceed our lock limits
@@ -494,7 +492,7 @@ export class JobProcessor {
 						name
 					);
 					await this.agenda.db.unlockJob(job.attrs);
-					return;
+					break;
 				}
 
 				log.extend('jobQueueFilling')(
@@ -513,9 +511,6 @@ export class JobProcessor {
 				this.lockedJobs.push(job);
 
 				this.enqueueJob(job);
-				await this.jobQueueFilling(name);
-			} else {
-				log.extend('jobQueueFilling')('Cannot lock job [%s]', name);
 			}
 		} catch (error) {
 			log.extend('jobQueueFilling')('[%s] job lock failed while filling queue', name, error);
